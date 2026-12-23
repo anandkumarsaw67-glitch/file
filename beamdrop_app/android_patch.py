@@ -16,14 +16,13 @@ PERMISSIONS = """    <!-- BeamDrop Offline Bluetooth / Wi-Fi Direct / Nearby Per
     <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE" android:minSdkVersion="31" />
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" android:minSdkVersion="31" />
     <uses-permission android:name="android.permission.BLUETOOTH_SCAN" android:minSdkVersion="31" />
-    <uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES" android:minSdkVersion="33" android:usesPermissionFlags="neverForLocation" />
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
 """
 
 if MANIFEST.exists():
     text = MANIFEST.read_text(encoding="utf-8")
-    if "NEARBY_WIFI_DEVICES" not in text:
+    if "BLUETOOTH_CONNECT" not in text:
         text = re.sub(r"(\n\s*<application\b)", "\n" + PERMISSIONS + r"\1", text, count=1)
     if "android:usesCleartextTraffic=" not in text:
         text = re.sub(

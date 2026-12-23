@@ -45,11 +45,19 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          flutter build apk --release 2>&1 | tee /tmp/android-build.log || {
-            echo "::error title=Android Build Failed::$(tail -n 30 /tmp/android-build.log | tr '\n' ' ' | cut -c1-1200)"
-            tail -n 80 /tmp/android-build.log
-            exit 1
-          }
+          for attempt in 1 2; do
+            echo "=== Android APK build attempt $attempt ==="
+            if flutter build apk --release 2>&1 | tee /tmp/android-build.log; then
+              exit 0
+            fi
+            if [ "$attempt" -eq 1 ]; then
+              echo "Attempt 1 failed, retrying once for transient network errors..."
+              sleep 10
+            fi
+          done
+          echo "::error title=Android Build Failed::$(tail -n 30 /tmp/android-build.log | tr '\n' ' ' | cut -c1-1200)"
+          tail -n 80 /tmp/android-build.log
+          exit 1
 
       - name: Upload Android APK artifact
         uses: actions/upload-artifact@v4

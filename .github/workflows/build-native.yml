@@ -35,14 +35,21 @@ jobs:
       - name: Generate Android project scaffolding
         run: flutter create --org com.beamdrop --project-name beamdrop_app --platforms=android .
 
-      - name: Patch AndroidManifest & minSdk
+      - name: Patch AndroidManifest, minSdk & R8 rules
         run: python3 android_patch.py
 
       - name: Install dependencies
         run: flutter pub get
 
       - name: Build Android Release APK
-        run: flutter build apk --release
+        shell: bash
+        run: |
+          set -o pipefail
+          flutter build apk --release 2>&1 | tee /tmp/android-build.log || {
+            echo "::error title=Android Build Failed::$(tail -n 30 /tmp/android-build.log | tr '\n' ' ' | cut -c1-1200)"
+            tail -n 80 /tmp/android-build.log
+            exit 1
+          }
 
       - name: Upload Android APK artifact
         uses: actions/upload-artifact@v4

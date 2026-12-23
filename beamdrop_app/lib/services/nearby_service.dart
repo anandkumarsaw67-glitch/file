@@ -14,7 +14,8 @@ import '../models/models.dart';
 /// Safely becomes a no-op on Windows.
 class NearbyService {
   static const String _serviceId = 'com.beamdrop.app';
-  static const Strategy _strategy = Strategy.P2P_STAR;
+  // P2P_POINT_TO_POINT negotiates the highest-bandwidth 1:1 Wi-Fi Direct/BLE link.
+  static const Strategy _strategy = Strategy.P2P_POINT_TO_POINT;
 
   final void Function(List<DiscoveredDevice> devices) onDevicesChanged;
   final void Function(IncomingPairRequest request) onPairRequest;
@@ -29,6 +30,10 @@ class NearbyService {
   final Map<int, int> _incomingMetaSizes = {};
   final Map<int, String> _incomingTempUris = {};
   final Set<int> _completedPayloadIds = {};
+  final Map<int, Stopwatch> _transferTimers = {};
+  final Map<int, int> _lastEmitMs = {};
+  final Map<int, int> _lastEmitBytes = {};
+  final Map<int, double> _smoothedSpeeds = {};
 
   bool _running = false;
   bool _autoAccept = false;
@@ -271,12 +276,34 @@ class NearbyService {
     };
 
     if (update.totalBytes > 0) {
+      final sw = _transferTimers.putIfAbsent(pid, () => Stopwatch()..start());
+      final nowMs = sw.elapsedMilliseconds;
+      final prevMs = _lastEmitMs[pid] ?? 0;
+      final prevBytes = _lastEmitBytes[pid] ?? 0;
+      double speed = _smoothedSpeeds[pid] ?? 0;
+
+      if (status == TransferStatus.active && nowMs - prevMs < 180) {
+        return;
+      }
+
+      if (nowMs > prevMs) {
+        final inst = ((update.bytesTransferred - prevBytes) * 1000.0) / (nowMs - prevMs);
+        speed = speed == 0 ? inst : (speed * 0.6 + inst * 0.4);
+      }
+      if (status == TransferStatus.completed && nowMs > 0) {
+        speed = (update.bytesTransferred * 1000.0) / nowMs;
+      }
+      _lastEmitMs[pid] = nowMs;
+      _lastEmitBytes[pid] = update.bytesTransferred;
+      _smoothedSpeeds[pid] = speed;
+
       onTransferUpdate(
         TransferItem(
           id: 'nearby-$pid',
           fileName: name,
           totalBytes: update.totalBytes,
           transferredBytes: update.bytesTransferred,
+          speedBytesPerSec: speed,
           direction: _incomingTempUris.containsKey(pid)
               ? TransferDirection.receive
               : TransferDirection.send,
@@ -284,6 +311,13 @@ class NearbyService {
           status: status,
         ),
       );
+
+      if (status != TransferStatus.active) {
+        _transferTimers.remove(pid);
+        _lastEmitMs.remove(pid);
+        _lastEmitBytes.remove(pid);
+        _smoothedSpeeds.remove(pid);
+      }
     }
 
     if (update.status == PayloadStatus.SUCCESS &&

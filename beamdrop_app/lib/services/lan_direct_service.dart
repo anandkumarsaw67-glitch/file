@@ -1,18 +1,22 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 import '../models/models.dart';
 
-/// Direct cross-platform discovery & streaming file transfer for
+/// High-speed cross-platform discovery & Turbo TCP raw socket file transfer for
 /// Android <-> Windows (both ways!) and Android <-> Android over Wi-Fi or Hotspot.
-/// Pure dart:io — zero C++ native plugin issues on Windows.
+/// Uses 1 MB buffered RandomAccessFile I/O + TCP_NODELAY for maximum throughput.
 class LanDirectService {
   static const int discoveryPort = 48320;
   static const int transferPort = 48321;
+  static const int turboTcpPort = 48322;
+  static const int chunkBytes = 1024 * 1024; // 1 MB turbo buffer
+  static const List<int> _turboMagic = [0x42, 0x44, 0x54, 0x50]; // "BDTP"
 
   final String selfId;
   final String selfPlatform;
@@ -26,6 +30,7 @@ class LanDirectService {
 
   RawDatagramSocket? _udpSocket;
   HttpServer? _httpServer;
+  ServerSocket? _turboServer;
   Timer? _beaconTimer;
   Timer? _pruneTimer;
 
@@ -35,6 +40,7 @@ class LanDirectService {
   String _deviceName;
   bool _autoAccept = false;
   int _activePort = transferPort;
+  int _activeTurboPort = turboTcpPort;
   DiscoveredDevice? _partner;
 
   LanDirectService({
@@ -51,6 +57,7 @@ class LanDirectService {
   }) : _deviceName = deviceName;
 
   int get listeningPort => _activePort;
+  int get listeningTurboPort => _activeTurboPort;
   DiscoveredDevice? get partner => _partner;
 
   void updateConfig({required String deviceName, required bool autoAccept}) {
@@ -60,6 +67,7 @@ class LanDirectService {
 
   Future<void> start() async {
     await _startHttpServer();
+    await _startTurboServer();
     await _startUdpDiscovery();
     _pruneTimer = Timer.periodic(const Duration(seconds: 4), (_) {
       final now = DateTime.now();
@@ -76,8 +84,10 @@ class LanDirectService {
     _pruneTimer?.cancel();
     _udpSocket?.close();
     await _httpServer?.close(force: true);
+    await _turboServer?.close();
     _udpSocket = null;
     _httpServer = null;
+    _turboServer = null;
     _devices.clear();
   }
 
@@ -111,6 +121,26 @@ class LanDirectService {
     _httpServer!.listen(_handleHttpRequest, onError: (_) {});
   }
 
+  Future<void> _startTurboServer() async {
+    try {
+      _turboServer = await ServerSocket.bind(
+        InternetAddress.anyIPv4,
+        turboTcpPort,
+        shared: true,
+      );
+    } catch (_) {
+      _turboServer = await ServerSocket.bind(InternetAddress.anyIPv4, 0);
+    }
+    _activeTurboPort = _turboServer!.port;
+    _turboServer!.listen(
+      (socket) {
+        socket.setOption(SocketOption.tcpNoDelay, true);
+        _handleTurboIncoming(socket);
+      },
+      onError: (_) {},
+    );
+  }
+
   Future<void> _startUdpDiscovery() async {
     try {
       _udpSocket = await RawDatagramSocket.bind(
@@ -131,9 +161,7 @@ class LanDirectService {
         const Duration(seconds: 2),
         (_) => _broadcastBeacon(),
       );
-    } catch (_) {
-      // Even if UDP broadcast port is restricted, manual IP connect still works!
-    }
+    } catch (_) {}
   }
 
   void _broadcastBeacon() {
@@ -146,6 +174,7 @@ class LanDirectService {
         'name': _deviceName,
         'platform': selfPlatform,
         'port': _activePort,
+        'turboPort': _activeTurboPort,
       }),
     );
     try {
@@ -162,6 +191,7 @@ class LanDirectService {
       final name = (msg['name'] as String?) ?? 'Device';
       final platform = (msg['platform'] as String?) ?? 'other';
       final port = (msg['port'] as num?)?.toInt() ?? transferPort;
+      final turboPort = (msg['turboPort'] as num?)?.toInt();
 
       _devices[id] = DiscoveredDevice(
         id: id,
@@ -170,10 +200,192 @@ class LanDirectService {
         mode: TransportMode.lan,
         host: datagram.address.address,
         port: port,
+        turboPort: turboPort,
         lastSeen: DateTime.now(),
       );
       onDevicesChanged(_devices.values.toList());
     } catch (_) {}
+  }
+
+  /// Turbo raw TCP receiver: reads 4-byte magic + 4-byte metadata length +
+  /// JSON header, then streams raw file bytes directly into a buffered RandomAccessFile.
+  Future<void> _handleTurboIncoming(Socket socket) async {
+    RandomAccessFile? raf;
+    String? destPath;
+    String transferId = 'turbo-rx-${DateTime.now().millisecondsSinceEpoch}';
+    String safeName = 'received_file';
+    int totalBytes = 0;
+    int received = 0;
+
+    try {
+      final headerBuf = BytesBuilder(copy: false);
+      int? metaLen;
+      bool headerParsed = false;
+
+      final stopwatch = Stopwatch()..start();
+      int lastEmitMs = 0;
+      int lastBytes = 0;
+      double smoothedSpeed = 0;
+
+      // Batch incoming socket chunks in memory up to 1 MB before disk write
+      final writeBuf = BytesBuilder(copy: false);
+
+      await for (final chunk in socket) {
+        if (!headerParsed) {
+          headerBuf.add(chunk);
+          final bytes = headerBuf.toBytes();
+          if (metaLen == null) {
+            if (bytes.length < 8) continue;
+            if (bytes[0] != _turboMagic[0] ||
+                bytes[1] != _turboMagic[1] ||
+                bytes[2] != _turboMagic[2] ||
+                bytes[3] != _turboMagic[3]) {
+              socket.add(utf8.encode('ERR_MAGIC\n'));
+              await socket.flush();
+              await socket.close();
+              return;
+            }
+            final bd = ByteData.sublistView(bytes, 4, 8);
+            metaLen = bd.getUint32(0, Endian.big);
+            if (metaLen <= 0 || metaLen > 65536) {
+              socket.add(utf8.encode('ERR_META\n'));
+              await socket.flush();
+              await socket.close();
+              return;
+            }
+          }
+
+          if (bytes.length < 8 + metaLen) continue;
+          final metaJson = utf8.decode(bytes.sublist(8, 8 + metaLen));
+          final meta = jsonDecode(metaJson) as Map<String, dynamic>;
+          final senderId = (meta['senderId'] as String?) ?? '';
+          if (_partner == null || _partner!.id != senderId) {
+            socket.add(utf8.encode('ERR_UNPAIRED\n'));
+            await socket.flush();
+            await socket.close();
+            return;
+          }
+
+          final rawName = (meta['name'] as String?) ?? 'received_file';
+          safeName = p.basename(rawName).replaceAll(RegExp(r'[\\/:*?"<>|]'), '_');
+          totalBytes = (meta['size'] as num?)?.toInt() ?? 0;
+          transferId = 'turbo-rx-${DateTime.now().millisecondsSinceEpoch}';
+
+          final saveDir = await _resolveDownloadDir();
+          await saveDir.create(recursive: true);
+          destPath = _uniquePath(saveDir.path, safeName);
+          raf = await File(destPath).open(mode: FileMode.write);
+          headerParsed = true;
+
+          // Write any payload bytes that arrived in the same packet as the header
+          if (bytes.length > 8 + metaLen) {
+            final remainder = bytes.sublist(8 + metaLen);
+            writeBuf.add(remainder);
+            received += remainder.length;
+          }
+          headerBuf.clear();
+        } else {
+          writeBuf.add(chunk);
+          received += chunk.length;
+        }
+
+        if (writeBuf.length >= chunkBytes) {
+          await raf!.writeFrom(writeBuf.takeBytes());
+        }
+
+        final nowMs = stopwatch.elapsedMilliseconds;
+        if (nowMs - lastEmitMs >= 180) {
+          final deltaMs = nowMs - lastEmitMs;
+          final instSpeed = ((received - lastBytes) * 1000.0) / (deltaMs > 0 ? deltaMs : 1);
+          smoothedSpeed = smoothedSpeed == 0 ? instSpeed : (smoothedSpeed * 0.6 + instSpeed * 0.4);
+          lastEmitMs = nowMs;
+          lastBytes = received;
+
+          onTransferUpdate(
+            TransferItem(
+              id: transferId,
+              fileName: safeName,
+              totalBytes: totalBytes > 0 ? totalBytes : received,
+              transferredBytes: received,
+              speedBytesPerSec: smoothedSpeed,
+              direction: TransferDirection.receive,
+              mode: TransportMode.lan,
+              status: TransferStatus.active,
+            ),
+          );
+        }
+      }
+
+      if (raf != null && writeBuf.isNotEmpty) {
+        await raf.writeFrom(writeBuf.takeBytes());
+      }
+      await raf?.flush();
+      await raf?.close();
+      raf = null;
+
+      if (!headerParsed || destPath == null) {
+        socket.add(utf8.encode('ERR_INCOMPLETE\n'));
+        await socket.flush();
+        await socket.close();
+        return;
+      }
+
+      final avgSpeed = stopwatch.elapsedMilliseconds > 0
+          ? (received * 1000.0) / stopwatch.elapsedMilliseconds
+          : 0.0;
+
+      socket.add(utf8.encode('OK:$received\n'));
+      await socket.flush();
+      await socket.close();
+
+      onTransferUpdate(
+        TransferItem(
+          id: transferId,
+          fileName: safeName,
+          totalBytes: totalBytes > 0 ? totalBytes : received,
+          transferredBytes: received,
+          speedBytesPerSec: avgSpeed,
+          direction: TransferDirection.receive,
+          mode: TransportMode.lan,
+          status: TransferStatus.completed,
+        ),
+      );
+
+      onFileReceived(
+        ReceivedFileItem(
+          id: transferId,
+          fileName: p.basename(destPath),
+          savedPath: destPath,
+          sizeBytes: received,
+          fromName: _partner?.name ?? 'Remote Device',
+          mode: TransportMode.lan,
+          receivedAt: DateTime.now(),
+        ),
+      );
+    } catch (e) {
+      await raf?.close();
+      if (destPath != null) {
+        try {
+          final f = File(destPath);
+          if (await f.exists()) await f.delete();
+        } catch (_) {}
+      }
+      onTransferUpdate(
+        TransferItem(
+          id: transferId,
+          fileName: safeName,
+          totalBytes: totalBytes,
+          transferredBytes: received,
+          direction: TransferDirection.receive,
+          mode: TransportMode.lan,
+          status: TransferStatus.failed,
+          error: '$e',
+        ),
+      );
+      try {
+        await socket.close();
+      } catch (_) {}
+    }
   }
 
   Future<void> _handleHttpRequest(HttpRequest req) async {
@@ -186,6 +398,7 @@ class LanDirectService {
           'name': _deviceName,
           'platform': selfPlatform,
           'port': _activePort,
+          'turboPort': _activeTurboPort,
         });
         return;
       }
@@ -199,6 +412,7 @@ class LanDirectService {
           mode: TransportMode.lan,
           host: (body['host'] as String?) ?? req.connectionInfo?.remoteAddress.address,
           port: (body['port'] as num?)?.toInt() ?? transferPort,
+          turboPort: (body['turboPort'] as num?)?.toInt(),
           lastSeen: DateTime.now(),
         );
         _devices[remote.id] = remote;
@@ -212,6 +426,7 @@ class LanDirectService {
             'id': selfId,
             'name': _deviceName,
             'platform': selfPlatform,
+            'turboPort': _activeTurboPort,
           });
           return;
         }
@@ -244,6 +459,7 @@ class LanDirectService {
           'id': selfId,
           'name': _deviceName,
           'platform': selfPlatform,
+          'turboPort': _activeTurboPort,
         });
         return;
       }
@@ -257,20 +473,15 @@ class LanDirectService {
         return;
       }
 
+      // Fast HTTP fallback for older peer versions
       if (req.method == 'POST' && path == '/receive') {
         final senderId = req.headers.value('x-sender-id') ?? '';
         if (_partner == null || _partner!.id != senderId) {
-          _sendJson(
-            req.response,
-            HttpStatus.forbidden,
-            {'error': 'Pairing required before sending files.'},
-          );
+          _sendJson(req.response, HttpStatus.forbidden, {'error': 'Pairing required.'});
           return;
         }
 
-        final rawName = Uri.decodeComponent(
-          req.headers.value('x-file-name') ?? 'received_file',
-        );
+        final rawName = Uri.decodeComponent(req.headers.value('x-file-name') ?? 'received_file');
         final safeName = p.basename(rawName).replaceAll(RegExp(r'[\\/:*?"<>|]'), '_');
         final totalBytes = req.contentLength;
         final transferId = 'lan-rx-${DateTime.now().millisecondsSinceEpoch}';
@@ -278,23 +489,35 @@ class LanDirectService {
         final saveDir = await _resolveDownloadDir();
         await saveDir.create(recursive: true);
         final destPath = _uniquePath(saveDir.path, safeName);
-        final file = File(destPath);
-        final sink = file.openWrite();
+        final raf = await File(destPath).open(mode: FileMode.write);
+        final writeBuf = BytesBuilder(copy: false);
 
         var received = 0;
+        var lastBytes = 0;
         var lastEmit = 0;
+        double speed = 0;
+        final sw = Stopwatch()..start();
+
         await for (final chunk in req) {
-          sink.add(chunk);
+          writeBuf.add(chunk);
           received += chunk.length;
-          final nowMs = DateTime.now().millisecondsSinceEpoch;
-          if (nowMs - lastEmit > 80) {
+          if (writeBuf.length >= chunkBytes) {
+            await raf.writeFrom(writeBuf.takeBytes());
+          }
+          final nowMs = sw.elapsedMilliseconds;
+          if (nowMs - lastEmit >= 180) {
+            final dt = nowMs - lastEmit;
+            final inst = ((received - lastBytes) * 1000.0) / (dt > 0 ? dt : 1);
+            speed = speed == 0 ? inst : (speed * 0.6 + inst * 0.4);
             lastEmit = nowMs;
+            lastBytes = received;
             onTransferUpdate(
               TransferItem(
                 id: transferId,
                 fileName: safeName,
                 totalBytes: totalBytes > 0 ? totalBytes : received,
                 transferredBytes: received,
+                speedBytesPerSec: speed,
                 direction: TransferDirection.receive,
                 mode: TransportMode.lan,
                 status: TransferStatus.active,
@@ -302,21 +525,25 @@ class LanDirectService {
             );
           }
         }
-        await sink.flush();
-        await sink.close();
+        if (writeBuf.isNotEmpty) await raf.writeFrom(writeBuf.takeBytes());
+        await raf.flush();
+        await raf.close();
 
+        final avgSpeed = sw.elapsedMilliseconds > 0
+            ? (received * 1000.0) / sw.elapsedMilliseconds
+            : 0.0;
         onTransferUpdate(
           TransferItem(
             id: transferId,
             fileName: safeName,
             totalBytes: received,
             transferredBytes: received,
+            speedBytesPerSec: avgSpeed,
             direction: TransferDirection.receive,
             mode: TransportMode.lan,
             status: TransferStatus.completed,
           ),
         );
-
         onFileReceived(
           ReceivedFileItem(
             id: transferId,
@@ -328,7 +555,6 @@ class LanDirectService {
             receivedAt: DateTime.now(),
           ),
         );
-
         _sendJson(req.response, HttpStatus.created, {'saved': true});
         return;
       }
@@ -362,6 +588,7 @@ class LanDirectService {
         mode: TransportMode.lan,
         host: host,
         port: (body['port'] as num?)?.toInt() ?? port,
+        turboPort: (body['turboPort'] as num?)?.toInt(),
         lastSeen: DateTime.now(),
       );
       _devices[dev.id] = dev;
@@ -389,6 +616,7 @@ class LanDirectService {
           'name': _deviceName,
           'platform': selfPlatform,
           'port': _activePort,
+          'turboPort': _activeTurboPort,
         }),
       );
       final res = await req.close();
@@ -397,6 +625,7 @@ class LanDirectService {
         final connected = target.copyWith(
           name: (body['name'] as String?) ?? target.name,
           platform: (body['platform'] as String?) ?? target.platform,
+          turboPort: (body['turboPort'] as num?)?.toInt() ?? target.turboPort,
         );
         _partner = connected;
         onConnected(connected);
@@ -429,12 +658,150 @@ class LanDirectService {
     onDisconnected('Disconnected');
   }
 
+  /// Sends a file at maximum Wi-Fi / Hotspot speed using Turbo raw TCP sockets
+  /// with 1 MB buffered RandomAccessFile reads and TCP_NODELAY.
   Future<void> sendFile(File file) async {
     final target = _partner;
     if (target == null || target.host == null || target.port == null) {
       onError('Connect to a device first.');
       return;
     }
+
+    if (target.turboPort != null) {
+      final ok = await _sendFileTurboTcp(file, target);
+      if (ok) return;
+    }
+    await _sendFileHttpFallback(file, target);
+  }
+
+  Future<bool> _sendFileTurboTcp(File file, DiscoveredDevice target) async {
+    final name = p.basename(file.path);
+    final size = await file.length();
+    final transferId = 'turbo-tx-${DateTime.now().millisecondsSinceEpoch}';
+    Socket? socket;
+    RandomAccessFile? raf;
+
+    try {
+      socket = await Socket.connect(
+        target.host!,
+        target.turboPort!,
+        timeout: const Duration(seconds: 5),
+      );
+      socket.setOption(SocketOption.tcpNoDelay, true);
+
+      final metaBytes = utf8.encode(
+        jsonEncode({'senderId': selfId, 'name': name, 'size': size}),
+      );
+      final header = ByteData(8);
+      header.setUint8(0, _turboMagic[0]);
+      header.setUint8(1, _turboMagic[1]);
+      header.setUint8(2, _turboMagic[2]);
+      header.setUint8(3, _turboMagic[3]);
+      header.setUint32(4, metaBytes.length, Endian.big);
+
+      socket.add(header.buffer.asUint8List());
+      socket.add(metaBytes);
+
+      raf = await file.open(mode: FileMode.read);
+      final buffer = Uint8List(chunkBytes);
+      int sent = 0;
+      int lastBytes = 0;
+      int lastEmitMs = 0;
+      double smoothedSpeed = 0;
+      final sw = Stopwatch()..start();
+
+      onTransferUpdate(
+        TransferItem(
+          id: transferId,
+          fileName: name,
+          totalBytes: size,
+          transferredBytes: 0,
+          direction: TransferDirection.send,
+          mode: TransportMode.lan,
+          status: TransferStatus.active,
+        ),
+      );
+
+      while (sent < size) {
+        final readCount = await raf.readInto(buffer);
+        if (readCount <= 0) break;
+        if (readCount == buffer.length) {
+          socket.add(Uint8List.fromList(buffer));
+        } else {
+          socket.add(Uint8List.fromList(buffer.sublist(0, readCount)));
+        }
+        sent += readCount;
+
+        // Periodically flush backpressure every 4 MB so RAM stays low and speed stays pinned high
+        if (sent % (4 * 1024 * 1024) == 0) {
+          await socket.flush();
+        }
+
+        final nowMs = sw.elapsedMilliseconds;
+        if (nowMs - lastEmitMs >= 180 || sent >= size) {
+          final dt = nowMs - lastEmitMs;
+          final inst = ((sent - lastBytes) * 1000.0) / (dt > 0 ? dt : 1);
+          smoothedSpeed = smoothedSpeed == 0 ? inst : (smoothedSpeed * 0.6 + inst * 0.4);
+          lastEmitMs = nowMs;
+          lastBytes = sent;
+          onTransferUpdate(
+            TransferItem(
+              id: transferId,
+              fileName: name,
+              totalBytes: size,
+              transferredBytes: sent,
+              speedBytesPerSec: smoothedSpeed,
+              direction: TransferDirection.send,
+              mode: TransportMode.lan,
+              status: TransferStatus.active,
+            ),
+          );
+        }
+      }
+
+      await raf.close();
+      raf = null;
+      await socket.flush();
+
+      // Wait briefly for receiver ACK
+      final ackFuture = utf8.decoder.bind(socket).join().timeout(
+            const Duration(seconds: 15),
+            onTimeout: () => 'OK',
+          );
+      await socket.close();
+      final ack = await ackFuture;
+
+      if (ack.startsWith('ERR_')) {
+        throw Exception(ack.trim());
+      }
+
+      final avgSpeed = sw.elapsedMilliseconds > 0
+          ? (sent * 1000.0) / sw.elapsedMilliseconds
+          : 0.0;
+
+      onTransferUpdate(
+        TransferItem(
+          id: transferId,
+          fileName: name,
+          totalBytes: size,
+          transferredBytes: size,
+          speedBytesPerSec: avgSpeed,
+          direction: TransferDirection.send,
+          mode: TransportMode.lan,
+          status: TransferStatus.completed,
+        ),
+      );
+      return true;
+    } catch (_) {
+      await raf?.close();
+      try {
+        socket?.destroy();
+      } catch (_) {}
+      return false;
+    }
+  }
+
+  Future<void> _sendFileHttpFallback(File file, DiscoveredDevice target) async {
     final name = p.basename(file.path);
     final size = await file.length();
     final transferId = 'lan-tx-${DateTime.now().millisecondsSinceEpoch}';
@@ -444,24 +811,34 @@ class LanDirectService {
       final req = await client.postUrl(
         Uri.parse('http://${target.host}:${target.port}/receive'),
       );
+      req.bufferOutput = false;
       req.contentLength = size;
       req.headers.set('x-sender-id', selfId);
       req.headers.set('x-file-name', Uri.encodeComponent(name));
       req.headers.contentType = ContentType.binary;
 
       var sent = 0;
+      var lastBytes = 0;
       var lastEmit = 0;
+      double speed = 0;
+      final sw = Stopwatch()..start();
+
       final stream = file.openRead().map((chunk) {
         sent += chunk.length;
-        final nowMs = DateTime.now().millisecondsSinceEpoch;
-        if (nowMs - lastEmit > 80 || sent >= size) {
+        final nowMs = sw.elapsedMilliseconds;
+        if (nowMs - lastEmit >= 180 || sent >= size) {
+          final dt = nowMs - lastEmit;
+          final inst = ((sent - lastBytes) * 1000.0) / (dt > 0 ? dt : 1);
+          speed = speed == 0 ? inst : (speed * 0.6 + inst * 0.4);
           lastEmit = nowMs;
+          lastBytes = sent;
           onTransferUpdate(
             TransferItem(
               id: transferId,
               fileName: name,
               totalBytes: size,
               transferredBytes: sent,
+              speedBytesPerSec: speed,
               direction: TransferDirection.send,
               mode: TransportMode.lan,
               status: TransferStatus.active,
@@ -474,12 +851,16 @@ class LanDirectService {
       await req.addStream(stream);
       final res = await req.close();
       if (res.statusCode >= 200 && res.statusCode < 300) {
+        final avgSpeed = sw.elapsedMilliseconds > 0
+            ? (size * 1000.0) / sw.elapsedMilliseconds
+            : 0.0;
         onTransferUpdate(
           TransferItem(
             id: transferId,
             fileName: name,
             totalBytes: size,
             transferredBytes: size,
+            speedBytesPerSec: avgSpeed,
             direction: TransferDirection.send,
             mode: TransportMode.lan,
             status: TransferStatus.completed,

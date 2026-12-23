@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>BeamDrop — Shared File</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a href="/" class="brand" aria-label="BeamDrop Home">
+        <img src="/favicon.svg" alt="BeamDrop">
+        <span>BeamDrop</span>
+      </a>
+      <div class="topbar-actions">
+        <button id="themeBtn" class="btn btn-secondary btn-icon" type="button" title="Toggle theme" aria-label="Toggle theme"></button>
+        <a href="/" class="btn btn-secondary">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+          <span>Upload Files</span>
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main class="share-container" id="shareRoot">
+    <div class="empty-state">
+      <p style="margin:0;">Loading shared content...</p>
+    </div>
+  </main>
+
+  <div id="modalRoot"></div>
+  <div id="toastRoot" class="toast-container"></div>
+
+  <script src="/share.js"></script>
+</body>
+</html>

@@ -1,0 +1,14 @@
+{
+  "name": "beamdrop-file-sharing",
+  "version": "1.0.0",
+  "description": "Fast, self-hosted file sharing web app for files, images, videos, audio, and documents.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "license": "MIT"
+}
